@@ -1,0 +1,70 @@
+{
+  "base": "0012fdd57534259b2415c32ae0b7430bdf6bc4ea",
+  "patch_sha256": "da128992d26a891f426c32d33cb361a99a666e6f7d850b1148d42b04e63df41e",
+  "input_sha256": "643dbc9fdba1ff966542401a693f9edad6c9091d2a8be0aa7a5ba70980bd4d49",
+  "files": [
+    {
+      "target": "160m/gguf/pythia-160m.Q4_K_M.gguf",
+      "type": "model",
+      "repo": "mradermacher/pythia-160m-GGUF",
+      "revision": "7a79d8f693376ce9f1ba21e2c0586c3bc874e68c",
+      "filename": "pythia-160m.Q4_K_M.gguf",
+      "bytes": 109765408,
+      "sha256": "d203ee230ba6dce85ab4411daf096af49302bff815cc6590e33ec0b498b7a904"
+    },
+    {
+      "target": "160m/gguf/pythia-160m.Q8_0.gguf",
+      "type": "model",
+      "repo": "mradermacher/pythia-160m-GGUF",
+      "revision": "7a79d8f693376ce9f1ba21e2c0586c3bc874e68c",
+      "filename": "pythia-160m.Q8_0.gguf",
+      "bytes": 174602272,
+      "sha256": "6768c9ddd98239c1cd7dcdce9891d8fe3356f9552e6686e396a990d0b206a0be"
+    },
+    {
+      "target": "410m/gguf/pythia-410m.Q4_K_M.gguf",
+      "type": "model",
+      "repo": "mradermacher/pythia-410m-GGUF",
+      "revision": "29569dd6a296a653472b3086dbc8ded8479e9707",
+      "filename": "pythia-410m.Q4_K_M.gguf",
+      "bytes": 266584992,
+      "sha256": "37e4d5a652c16ab10ef6571d5c562bb5677461493a0e27d18a38c5697d03f2c9"
+    },
+    {
+      "target": "410m/gguf/pythia-410m.Q8_0.gguf",
+      "type": "model",
+      "repo": "mradermacher/pythia-410m-GGUF",
+      "revision": "29569dd6a296a653472b3086dbc8ded8479e9707",
+      "filename": "pythia-410m.Q8_0.gguf",
+      "bytes": 433397664,
+      "sha256": "648402e5d816f487f0ee55f831f35bb9bd043db066f36cf9b31acfd68b09e91e"
+    },
+    {
+      "target": "70m/gguf/pythia-70m.Q4_K_M.gguf",
+      "type": "model",
+      "repo": "mradermacher/pythia-70m-GGUF",
+      "revision": "52d6f045404c9f93418df2a0144d20c9de34316b",
+      "filename": "pythia-70m.Q4_K_M.gguf",
+      "bytes": 49300128,
+      "sha256": "e2ca05b3bd3a08a8f53aa200989d434f7f47f19906a31d0193280d674ae41374"
+    },
+    {
+      "target": "70m/gguf/pythia-70m.Q8_0.gguf",
+      "type": "model",
+      "repo": "mradermacher/pythia-70m-GGUF",
+      "revision": "52d6f045404c9f93418df2a0144d20c9de34316b",
+      "filename": "pythia-70m.Q8_0.gguf",
+      "bytes": 76722336,
+      "sha256": "bfb20e9a71e764a6656e6bae10db176145939aa652f309ca77dca25a43967299"
+    },
+    {
+      "target": "wikitext.parquet",
+      "type": "dataset",
+      "repo": "Salesforce/wikitext",
+      "revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+      "filename": "wikitext-2-raw-v1/test-00000-of-00001.parquet",
+      "bytes": 732610,
+      "sha256": "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91"
+    }
+  ]
+}

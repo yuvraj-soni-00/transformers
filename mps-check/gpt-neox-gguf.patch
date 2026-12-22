@@ -1,0 +1,380 @@
+diff --git a/docs/source/en/quantization/gguf.md b/docs/source/en/quantization/gguf.md
+index 512921d915947965bad07577ac8a74231bfbe9f5..b8bda4e2b1106571bf62cbde0501de76aafcd5f8 100644
+--- a/docs/source/en/quantization/gguf.md
++++ b/docs/source/en/quantization/gguf.md
+@@ -53,7 +53,7 @@ moe_model = AutoModelForCausalLM.from_pretrained(moe_model_id, gguf_file=moe_fil
+ moe_tokenizer = AutoTokenizer.from_pretrained(moe_model_id, gguf_file=moe_filename)
+ ```
+ 
+-The packed path currently supports Qwen3, Qwen3.5, Qwen3.5 MoE, and LFM2. Packed loads use float32 automatically because it's faster on MPS. If you set another `dtype`, the loader returns a warning. Other architectures go through the legacy loader.
++The packed path currently supports GPT-NeoX, Qwen3, Qwen3.5, Qwen3.5 MoE, and LFM2. Packed loads use float32 automatically because it's faster on MPS. If you set another `dtype`, the loader returns a warning. Other architectures go through the legacy loader.
+ 
+ ## Attention
+ 
+@@ -84,7 +84,7 @@ model = AutoModelForCausalLM.from_pretrained(
+ 
+ You get a regular dense model in the `dtype` you passed.
+ 
+-Architectures other than Qwen3, Qwen3.5, Qwen3.5 MoE, and LFM2 go through the legacy loader, which always dequantizes.
++Architectures other than GPT-NeoX, Qwen3, Qwen3.5, Qwen3.5 MoE, and LFM2 go through the legacy loader, which always dequantizes.
+ 
+ > [!TIP]
+ > The legacy loader supports Llama, Mistral, Qwen2, Qwen2Moe, Phi3, Bloom, Falcon, StableLM, GPT2, Starcoder2, and [more](https://github.com/huggingface/transformers/blob/main/src/transformers/integrations/ggml.py).
+diff --git a/src/transformers/integrations/gguf/gguf_config_mapping.py b/src/transformers/integrations/gguf/gguf_config_mapping.py
+index c2dbf561514b3f61baeb1e80ec606abd94b8bd68..5a94c9aebc5d75f5f21cd3a2536c4f136894d66f 100644
+--- a/src/transformers/integrations/gguf/gguf_config_mapping.py
++++ b/src/transformers/integrations/gguf/gguf_config_mapping.py
+@@ -84,6 +84,37 @@ def _qwen35moe_config(metadata: dict, tensor_names: tuple[str, ...]) -> dict:
+     }
+ 
+ 
++def _gptneox_config(metadata: dict, tensor_names: tuple[str, ...]) -> dict:
++    """GPT-NeoX stores the rotary width in dimensions per head and the attention bias in the tensor table."""
++    key = lambda name: metadata[f"gptneox.{name}"]  # noqa: E731
++    hidden_size = key("embedding_length")
++    num_heads = key("attention.head_count")
++    head_dim = hidden_size // num_heads
++    return {
++        "model_type": "gpt_neox",
++        "architectures": ["GPTNeoXForCausalLM"],
++        "max_position_embeddings": key("context_length"),
++        "hidden_size": hidden_size,
++        "num_attention_heads": num_heads,
++        "intermediate_size": key("feed_forward_length"),
++        "num_hidden_layers": key("block_count"),
++        "layer_norm_eps": key("attention.layer_norm_epsilon"),
++        "attention_bias": "blk.0.attn_qkv.bias" in tensor_names,
++        "use_parallel_residual": metadata.get("gptneox.use_parallel_residual", True),
++        "hidden_act": metadata.get("gptneox.hidden_activation", "gelu"),
++        "rope_parameters": {
++            "rope_type": "default",
++            "rope_theta": metadata.get("gptneox.rope.freq_base", 10000.0),
++            "partial_rotary_factor": key("rope.dimension_count") / head_dim,
++        },
++        "vocab_size": metadata["tokenizer.ggml.tokens"],
++        "tie_word_embeddings": "output.weight" not in tensor_names,
++        "eos_token_id": metadata.get("tokenizer.ggml.eos_token_id"),
++        "bos_token_id": metadata.get("tokenizer.ggml.bos_token_id"),
++        "pad_token_id": metadata.get("tokenizer.ggml.padding_token_id"),
++    }
++
++
+ def _lfm2_config(metadata: dict, tensor_names: tuple[str, ...]) -> dict:
+     """LFM2: short convolutions, with full attention on some layers."""
+     key = lambda name: metadata[f"lfm2.{name}"]  # noqa: E731
+@@ -141,6 +172,7 @@ def _qwen3_config(metadata: dict, tensor_names: tuple[str, ...]) -> dict:
+ 
+ 
+ GGUF_CONFIG_ARCHS = {
++    "gptneox": _gptneox_config,
+     "qwen3": _qwen3_config,
+     "qwen35": _qwen35_config,
+     "qwen35moe": _qwen35moe_config,
+diff --git a/src/transformers/integrations/gguf/gguf_conversion_mapping.py b/src/transformers/integrations/gguf/gguf_conversion_mapping.py
+index 556f06fdca27e28816a089f43956d0f4079027a8..16db8568ca386df9bb5b2f4dc1c395b07d0c43b9 100644
+--- a/src/transformers/integrations/gguf/gguf_conversion_mapping.py
++++ b/src/transformers/integrations/gguf/gguf_conversion_mapping.py
+@@ -201,6 +201,29 @@ def _qwen35moe(config) -> list[WeightTransform]:
+     return _qwen35(config) + routed + [fuse_gate_up, restore_gate]
+ 
+ 
++def _gptneox(config) -> list[WeightTransform]:
++    """Undo llama.cpp's QKV layout for both the fused projection and its bias."""
++    num_heads = config.num_attention_heads
++    head_dim = config.hidden_size // num_heads
++    return [
++        WeightRenaming(r"^token_embd\.", "gpt_neox.embed_in."),
++        WeightRenaming(r"^output\.", "lm_head."),
++        WeightRenaming(r"^output_norm\.", "gpt_neox.final_layer_norm."),
++        WeightRenaming(r"^blk\.", "gpt_neox.layers."),
++        WeightRenaming(r"\.attn_norm\.", ".input_layernorm."),
++        WeightRenaming(r"\.ffn_norm\.", ".post_attention_layernorm."),
++        WeightRenaming(r"\.attn_output\.", ".attention.dense."),
++        WeightRenaming(r"\.ffn_up\.", ".mlp.dense_h_to_4h."),
++        WeightRenaming(r"\.ffn_down\.", ".mlp.dense_4h_to_h."),
++        # GGUF groups all Q heads, then all K, then all V. GPT-NeoX groups Q, K and V within each head.
++        WeightConverter(
++            source_patterns=r"\.attn_qkv\.",
++            target_patterns=".attention.query_key_value.",
++            operations=[TiledToGroupedRows(num_heads, 3, head_dim)],
++        ),
++    ]
++
++
+ def _lfm2(config) -> list[WeightTransform]:
+     """LFM2: short-convolution blocks, with full attention on some layers.
+ 
+@@ -250,6 +273,7 @@ def _qwen3(config) -> list[WeightTransform]:
+ 
+ # gguf `general.architecture` -> builder taking the model config
+ GGUF_ARCHS = {
++    "gptneox": _gptneox,
+     "qwen3": _qwen3,
+     "qwen35": _qwen35,
+     "qwen35moe": _qwen35moe,
+diff --git a/src/transformers/integrations/gguf/gguf_tokenizer_mapping.py b/src/transformers/integrations/gguf/gguf_tokenizer_mapping.py
+index cba0e91a651d2c6dcb3fd0ac15c0c6868197e86e..1e24e2f027c1d7ca171246ae7a941e5f130d1adb 100644
+--- a/src/transformers/integrations/gguf/gguf_tokenizer_mapping.py
++++ b/src/transformers/integrations/gguf/gguf_tokenizer_mapping.py
+@@ -33,6 +33,7 @@ from tokenizers import AddedToken, Regex, Tokenizer, normalizers, pre_tokenizers
+ from ...convert_slow_tokenizer import bytes_to_unicode
+ from ...models.gemma.tokenization_gemma import GemmaTokenizer
+ from ...models.gpt2.tokenization_gpt2 import GPT2Tokenizer
++from ...models.gpt_neox.tokenization_gpt_neox import GPTNeoXTokenizer
+ from ...models.llama.tokenization_llama import LlamaTokenizer
+ from ...models.qwen2.tokenization_qwen2 import PRETOKENIZE_REGEX as _QWEN2_SPLIT
+ from ...models.qwen3_5.tokenization_qwen3_5 import PRETOKENIZE_REGEX as _QWEN35_SPLIT
+@@ -100,6 +101,9 @@ def get_gguf_tokenizer(gguf_path: str) -> tuple[str, dict, dict]:
+     for name, key in _SPECIAL_TOKENS.items():
+         token_id = metadata.get(f"tokenizer.ggml.{key}")
+         tokenizer_config[name] = tokenizer["tokens"][token_id] if token_id is not None else None
++    # Pythia marks its padding token as CONTROL but omits the padding id.
++    if architecture == "gptneox" and tokenizer_config["pad_token"] is None and "<|padding|>" in tokenizer["tokens"]:
++        tokenizer_config["pad_token"] = "<|padding|>"
+     return architecture, tokenizer, tokenizer_config
+ 
+ 
+@@ -151,6 +155,21 @@ def gemma_tokenizer(tokenizer_dict):
+     return sentencepiece_tokenizer(respelled, GemmaTokenizer, vocab_scores=positions)
+ 
+ 
++def gptneox_tokenizer(tokenizer_dict):
++    """Keep Pythia's literal runs of spaces distinct from byte-level BPE merges and restore NFC normalization."""
++    tokens = tokenizer_dict["tokens"]
++    types = tokenizer_dict.get("token_type")
++    # llama.cpp fills the embedding table with trailing UNUSED tokens beyond the tokenizer's vocabulary.
++    size = len(tokens)
++    while types and size and types[size - 1] == 5:
++        size -= 1
++    vocab = {token: index for index, token in enumerate(tokens[:size])}
++    # The file supplies its own special tokens. Class defaults could allocate ids past the embedding table.
++    return GPTNeoXTokenizer(
++        vocab=vocab, merges=get_merges(tokenizer_dict), bos_token=None, eos_token=None, unk_token=None, pad_token=None
++    )
++
++
+ def byte_level_tokenizer(tokenizer_dict):
+     """Byte-level BPE"""
+     spelling = bytes_to_unicode()
+@@ -222,6 +241,8 @@ def add_gguf_special_tokens(tokenizer, tokenizer_dict):
+ 
+ def select_tokenizer_builder(architecture: str, tokenizer_type: str | None):
+     """The builder for the tokenizer a file describes, from `tokenizer.ggml.model`."""
++    if tokenizer_type == "gpt2" and architecture == "gptneox":
++        return gptneox_tokenizer
+     if tokenizer_type == "llama" and architecture in GGUF_SENTENCEPIECE_BUILDERS:
+         return GGUF_SENTENCEPIECE_BUILDERS[architecture]
+     if tokenizer_type in GGUF_TOKENIZER_TYPES:
+diff --git a/src/transformers/integrations/gguf/utils.py b/src/transformers/integrations/gguf/utils.py
+index e7a00c3b309f9dd78995a63d45b09cbca797f70f..418a7533c899694715afce44610b4e12701677ae 100644
+--- a/src/transformers/integrations/gguf/utils.py
++++ b/src/transformers/integrations/gguf/utils.py
+@@ -42,7 +42,10 @@ def get_gguf_conversion_mapping(gguf_arch: str, config) -> list[WeightTransform]
+ 
+ 
+ def get_gguf_plan(
+-    header: GgufHeader, mapping: list[WeightTransform]
++    header: GgufHeader,
++    mapping: list[WeightTransform],
++    base_model_prefix: str | None = None,
++    meta_state_dict: dict | None = None,
+ ) -> tuple[dict[str, int], dict[str, int], dict[str, torch.Tensor]]:
+     """Work out, for every tensor the file stores as blocks, whether it can stay that way.
+ 
+@@ -71,7 +74,10 @@ def get_gguf_plan(
+     for gguf_name, ggml_type in header.ggml_types.items():
+         if ggml_type not in GGML_BLOCK:
+             continue
+-        param_name, source_pattern = rename_source_key(gguf_name, renamings, converters)
++        # Match the loader's prefix handling so a bare base model also finds its packed or dequantized weights.
++        param_name, source_pattern = rename_source_key(
++            gguf_name, renamings, converters, base_model_prefix, meta_state_dict
++        )
+         quantized[param_name] = ggml_type
+         converter = pattern_to_converter.get(source_pattern)
+         operations = getattr(converter, "operations", ())
+diff --git a/src/transformers/quantizers/quantizer_gguf.py b/src/transformers/quantizers/quantizer_gguf.py
+index d21305aa595166076de98ef2a74b82ed7d5d6983..7fa805ca14e78e2736cd8104874f875db2035aae 100644
+--- a/src/transformers/quantizers/quantizer_gguf.py
++++ b/src/transformers/quantizers/quantizer_gguf.py
+@@ -139,7 +139,9 @@ class GgufHfQuantizer(HfQuantizer):
+         if not self.supported:
+             return
+         self.mapping = get_gguf_conversion_mapping(self.header.architecture, model.config)
+-        self.quantized, packable, self.input_permutations = get_gguf_plan(self.header, self.mapping)
++        self.quantized, packable, self.input_permutations = get_gguf_plan(
++            self.header, self.mapping, model.base_model_prefix, model.state_dict()
++        )
+         if self.quantization_config.dequantize:
+             return
+         self.packed_modules = replace_with_gguf_modules(model, packable, self.kernel, self.dtype)
+diff --git a/tests/quantization/ggml/test_gguf_integration.py b/tests/quantization/ggml/test_gguf_integration.py
+index 8268c44fcca31d472dbf3f64964c3d64ae5e9653..65f0884d87373afa799288ecc3dedd360ec74a1f 100644
+--- a/tests/quantization/ggml/test_gguf_integration.py
++++ b/tests/quantization/ggml/test_gguf_integration.py
+@@ -20,10 +20,13 @@ import unittest.mock
+ 
+ from transformers import (
+     AutoConfig,
++    AutoModel,
+     AutoModelForCausalLM,
+     AutoTokenizer,
+     GenerationConfig,
+     GgufConfig,
++    GPTNeoXConfig,
++    GPTNeoXForCausalLM,
+     Lfm2ForCausalLM,
+     Qwen3_5ForCausalLM,
+     Qwen3_5MoeForCausalLM,
+@@ -67,6 +70,82 @@ class GgufDequantizeTest(unittest.TestCase):
+                 self.assertTrue(np.array_equal(ours, theirs.reshape(-1)[: ours.size], equal_nan=True))
+ 
+ 
++class GPTNeoXGgufMappingTest(unittest.TestCase):
++    def test_config_from_metadata(self):
++        from transformers.integrations.gguf import get_gguf_config
++
++        metadata = {
++            "general.architecture": "gptneox",
++            "gptneox.context_length": 128,
++            "gptneox.embedding_length": 32,
++            "gptneox.attention.head_count": 4,
++            "gptneox.feed_forward_length": 128,
++            "gptneox.block_count": 2,
++            "gptneox.attention.layer_norm_epsilon": 1e-5,
++            "gptneox.rope.dimension_count": 4,
++            "gptneox.rope.freq_base": 50000.0,
++            "gptneox.use_parallel_residual": False,
++            "tokenizer.ggml.tokens": 128,
++        }
++        config = AutoConfig.for_model(**get_gguf_config(metadata, ("token_embd.weight", "blk.0.attn_qkv.weight")))
++        self.assertIsInstance(config, GPTNeoXConfig)
++        self.assertEqual(config.rope_parameters["partial_rotary_factor"], 0.5)
++        self.assertEqual(config.rope_parameters["rope_theta"], 50000.0)
++        self.assertFalse(config.use_parallel_residual)
++        self.assertFalse(config.attention_bias)
++        self.assertTrue(config.tie_word_embeddings)
++
++    def test_qkv_rows_are_grouped_by_head(self):
++        from transformers.core_model_loading import WeightConverter, WeightRenaming, rename_source_key
++        from transformers.integrations.gguf import get_gguf_conversion_mapping
++
++        config = GPTNeoXConfig(hidden_size=4, num_attention_heads=2)
++        mapping = get_gguf_conversion_mapping("gptneox", config)
++        renamings = [entry for entry in mapping if isinstance(entry, WeightRenaming)]
++        converters = [entry for entry in mapping if isinstance(entry, WeightConverter)]
++        # Q0 Q1 K0 K1 V0 V1 -> Q0 K0 V0 Q1 K1 V1, two rows per head, including the bias.
++        order = [0, 1, 4, 5, 8, 9, 2, 3, 6, 7, 10, 11]
++        packed = torch.arange(36, dtype=torch.uint8).reshape(12, 3)
++        for suffix, tensor in (("weight", packed), ("bias", torch.arange(12, dtype=torch.float32))):
++            with self.subTest(suffix=suffix):
++                source = f"blk.0.attn_qkv.{suffix}"
++                target, pattern = rename_source_key(source, renamings, converters)
++                self.assertEqual(target, f"gpt_neox.layers.0.attention.query_key_value.{suffix}")
++                converter = next(entry for entry in converters if pattern in entry.source_patterns)
++                converter.add_tensor(target, source, pattern, tensor)
++                torch.testing.assert_close(converter.convert(target)[target], tensor[order])
++
++    def test_tokenizer_keeps_literal_spaces_and_omits_unused_rows(self):
++        from transformers.integrations.gguf import convert_gguf_tokenizer
++
++        metadata = {
++            "tokenizer_type": "gpt2",
++            "tokens": ["a", "b", "ab", "  ", "[PAD4]"],
++            "token_type": [1, 1, 1, 4, 5],
++            "merges": ["a b"],
++        }
++        tokenizer, _ = convert_gguf_tokenizer("gptneox", metadata)
++        self.assertEqual(tokenizer.get_vocab_size(), 4)
++        self.assertEqual(tokenizer.encode("ab  a").ids, [2, 3, 0])
++
++    def test_quantized_weights_use_the_target_model_prefix(self):
++        from transformers.integrations.gguf import get_gguf_conversion_mapping, get_gguf_plan
++        from transformers.integrations.gguf.reader import GgufHeader, TensorInfo
++
++        config = GPTNeoXConfig(hidden_size=32, num_attention_heads=4)
++        mapping = get_gguf_conversion_mapping("gptneox", config)
++        # Q8_0 stores each row of 32 values as 34 bytes.
++        tensor = TensorInfo("blk.0.attn_qkv.weight", (96, 32), 8, 0, 96 * 34)
++        header = GgufHeader("test.gguf", "gptneox", (tensor,), 0)
++        for prefix in ("", "gpt_neox."):
++            with self.subTest(prefix=prefix):
++                key = f"{prefix}layers.0.attention.query_key_value.weight"
++                state = {key: torch.empty(tensor.shape, device="meta")}
++                quantized, packable, _ = get_gguf_plan(header, mapping, "gpt_neox", state)
++                self.assertEqual(quantized, {key: tensor.ggml_type})
++                self.assertEqual(packable, quantized)
++
++
+ class GgufTokenizerTesterMixin:
+     """A tokenizer built from a GGUF file's metadata is the one the reference repo ships.
+ 
+@@ -167,6 +246,7 @@ class GgufTokenizerTesterMixin:
+ class GgufModelIntegrationTesterMixin(GgufTokenizerTesterMixin):
+     """Tests every integrated architecture must pass."""
+ 
++    dequantized_dtype = "bfloat16"
+     # Per-parameter relative tolerances, for an architecture whose conversion cannot be exact.
+     inexact_params: dict[str, float] = {}
+ 
+@@ -194,7 +274,7 @@ class GgufModelIntegrationTesterMixin(GgufTokenizerTesterMixin):
+ 
+     def reference_state_dict(self):
+         """Parameters of the reference model, keyed to match the GGUF-loaded one."""
+-        reference = AutoModelForCausalLM.from_pretrained(self.reference_repo, dtype=torch.bfloat16)
++        reference = AutoModelForCausalLM.from_pretrained(self.reference_repo, dtype=self.model.dtype)
+         state_dict = {}
+         for name, tensor in reference.state_dict().items():
+             mapped = self.map_reference_key(name)
+@@ -286,7 +366,7 @@ class GgufModelIntegrationTesterMixin(GgufTokenizerTesterMixin):
+         """The same file unpacked at load, which is how every other device reads it."""
+         model = self.load_gguf_model(
+             self.quantized_gguf_file,
+-            dtype=torch.bfloat16,  # a quantized file has no float type of its own, so this would be f32
++            dtype=self.dequantized_dtype,
+             quantization_config=GgufConfig(gguf_file=self.quantized_gguf_file, dequantize=True),
+         )
+         self.assertEqual(
+@@ -491,6 +571,42 @@ class Qwen35MoeLargeGgufModelTest(GgufModelIntegrationTesterMixin, unittest.Test
+         pass
+ 
+ 
++@slow
++class GPTNeoXGgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
++    gguf_repo = "mradermacher/pythia-70m-GGUF"
++    gguf_file = "pythia-70m.f16.gguf"
++    quantized_gguf_file = "pythia-70m.Q4_K_M.gguf"
++    reference_repo = "EleutherAI/pythia-70m"
++    model_class = GPTNeoXForCausalLM
++
++    # Even the original Pythia checkpoint gives different completions in bfloat16 on CPU.
++    dequantized_dtype = "float32"
++    prompt = "The first ten numbers are 1, 2, 3, 4, 5,"
++    expected_completion = " 6, 7, 8"
++    tokenizer_texts = GgufTokenizerTesterMixin.tokenizer_texts + ("    cafe\u0301",)
++
++    def test_padding_and_vocabulary(self):
++        self.assertEqual(self.tokenizer.pad_token_id, self.reference_tokenizer.pad_token_id)
++        self.assertEqual(self.tokenizer.get_vocab(), self.reference_tokenizer.get_vocab())
++
++    def test_quantized_base_model_matches_causal_lm(self):
++        # AutoModel drops the gpt_neox prefix. The dequantization plan must follow the renamed keys.
++        def load(model_class):
++            return model_class.from_pretrained(
++                self.gguf_repo,
++                gguf_file=self.quantized_gguf_file,
++                quantization_config=GgufConfig(gguf_file=self.quantized_gguf_file, dequantize=True),
++                dtype=torch.float32,
++                device_map="cpu",
++            )
++
++        inputs = self.tokenizer("def square(x):\n    return x * x", return_tensors="pt")
++        with torch.inference_mode():
++            expected = load(AutoModelForCausalLM).base_model(**inputs).last_hidden_state
++            actual = load(AutoModel)(**inputs).last_hidden_state
++        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
++
++
+ @require_torch_accelerator
+ @slow
+ class Lfm2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
