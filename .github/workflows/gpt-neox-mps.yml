@@ -10,7 +10,7 @@ permissions:
 jobs:
   metal:
     if: github.repository == 'yuvraj-soni-00/transformers'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 35
     env:
       PYTORCH_ENABLE_MPS_FALLBACK: "0"
@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 5
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
         with:
           python-version: "3.12"
@@ -33,7 +33,9 @@ jobs:
           uname -m
           sw_vers
           test "$(uname -m)" = arm64
-          test "$(git rev-parse HEAD^)" = 0012fdd57534259b2415c32ae0b7430bdf6bc4ea
+          base=0012fdd57534259b2415c32ae0b7430bdf6bc4ea
+          git merge-base --is-ancestor "$base" HEAD
+          git diff --exit-code "$base" HEAD -- . ':(exclude)mps-check/**' ':(exclude).github/workflows/gpt-neox-mps.yml'
           echo 'da128992d26a891f426c32d33cb361a99a666e6f7d850b1148d42b04e63df41e  mps-check/gpt-neox-gguf.patch' | shasum -a 256 -c -
           git apply --check mps-check/gpt-neox-gguf.patch
           git apply mps-check/gpt-neox-gguf.patch
