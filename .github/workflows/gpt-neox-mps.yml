@@ -10,7 +10,7 @@ permissions:
 jobs:
   metal:
     if: github.repository == 'yuvraj-soni-00/transformers'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 35
     env:
       PYTORCH_ENABLE_MPS_FALLBACK: "0"
